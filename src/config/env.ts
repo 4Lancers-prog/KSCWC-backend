@@ -23,10 +23,17 @@ const EnvSchema = z.object({
     .transform((v) => v === 'true'),
 
   // File-storage backend: 'mongodb' (default — bytes in MongoDB, persists across redeploys),
-  // 'supabase' (when SUPABASE_* are set), or 'local' (local disk; dev/self-host only).
-  STORAGE_DRIVER: z.enum(['mongodb', 'supabase', 'local']).optional(),
+  // 'cloudinary' (when CLOUDINARY_* are set), 'supabase' (when SUPABASE_* are set),
+  // or 'local' (local disk; dev/self-host only).
+  STORAGE_DRIVER: z.enum(['mongodb', 'supabase', 'cloudinary', 'local']).optional(),
   SUPABASE_URL: z.string().optional().default(''),
   SUPABASE_SERVICE_ROLE_KEY: z.string().optional().default(''),
+  // Cloudinary media storage (private/authenticated delivery). Either set the three fields, or a
+  // single CLOUDINARY_URL of the form cloudinary://<api_key>:<api_secret>@<cloud_name>.
+  CLOUDINARY_CLOUD_NAME: z.string().optional().default(''),
+  CLOUDINARY_API_KEY: z.string().optional().default(''),
+  CLOUDINARY_API_SECRET: z.string().optional().default(''),
+  CLOUDINARY_URL: z.string().optional().default(''),
   OBJECT_STORAGE_BUCKET_PRIVATE: z.string().default('kscwc-private'),
   OBJECT_STORAGE_BUCKET_PUBLIC: z.string().default('kscwc-public'),
 
