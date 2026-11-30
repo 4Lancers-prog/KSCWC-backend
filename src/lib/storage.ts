@@ -8,6 +8,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { createClient } from '@supabase/supabase-js';
+import { v2 as cloudinary } from 'cloudinary';
 import { env } from '../config/env';
 import { connectDb } from './db';
 import { StoredFile } from '../db/models';
@@ -113,11 +114,87 @@ function createMongoBackend(): StorageBackend {
   };
 }
 
+// ── Cloudinary backend ─────────────────────────────────────────────────────
+// Stores media in Cloudinary as PRIVATE (authenticated) assets — not publicly guessable. The
+// storage key maps to a Cloudinary public_id; the file extension picks image vs raw delivery.
+// getPrivate fetches the bytes through a short-lived signed download URL, so the existing
+// streaming routes keep working unchanged; getSignedUrl hands back that signed URL directly.
+const CLOUDINARY_IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'avif', 'bmp', 'tiff', 'svg']);
+function createCloudinaryBackend(): StorageBackend {
+  if (env.CLOUDINARY_URL) {
+    cloudinary.config({ secure: true }); // SDK reads CLOUDINARY_URL from the environment
+  } else {
+    cloudinary.config({
+      cloud_name: env.CLOUDINARY_CLOUD_NAME,
+      api_key: env.CLOUDINARY_API_KEY,
+      api_secret: env.CLOUDINARY_API_SECRET,
+      secure: true,
+    });
+  }
+  const split = (key: string) => {
+    const dot = key.lastIndexOf('.');
+    const ext = dot >= 0 ? key.slice(dot + 1).toLowerCase() : '';
+    const publicId = dot >= 0 ? key.slice(0, dot) : key;
+    const resourceType: 'image' | 'raw' = ext && CLOUDINARY_IMAGE_EXT.has(ext) ? 'image' : 'raw';
+    return { publicId, ext, resourceType };
+  };
+  const signedUrl = (key: string, expiresInSeconds: number) => {
+    const { publicId, ext, resourceType } = split(key);
+    return cloudinary.utils.private_download_url(publicId, ext || '', {
+      resource_type: resourceType,
+      type: 'authenticated',
+      expires_at: Math.floor(Date.now() / 1000) + expiresInSeconds,
+    });
+  };
+  return {
+    async putPrivate(key, data, contentType) {
+      const { publicId, ext, resourceType } = split(key);
+      const dataUri = `data:${contentType ?? 'application/octet-stream'};base64,${data.toString('base64')}`;
+      await cloudinary.uploader.upload(dataUri, {
+        public_id: publicId,
+        resource_type: resourceType,
+        type: 'authenticated',
+        overwrite: true,
+        invalidate: true,
+        ...(ext ? { format: ext } : {}),
+      });
+      return key;
+    },
+    async getPrivate(key) {
+      const res = await fetch(signedUrl(key, 300));
+      if (!res.ok) throw new Error(`storage object not found: ${key} (${res.status})`);
+      return Buffer.from(await res.arrayBuffer());
+    },
+    async existsPrivate(key) {
+      const { publicId, resourceType } = split(key);
+      try {
+        await cloudinary.api.resource(publicId, { resource_type: resourceType, type: 'authenticated' });
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    async getSignedUrl(key, expiresInSeconds = 600) {
+      return signedUrl(key, expiresInSeconds);
+    },
+  };
+}
+
 const useSupabase = !!(env.SUPABASE_URL && env.SUPABASE_SERVICE_ROLE_KEY);
-// Default to MongoDB (durable, always available). SUPABASE_* opts into Supabase; STORAGE_DRIVER overrides.
-const driver = env.STORAGE_DRIVER ?? (useSupabase ? 'supabase' : 'mongodb');
+const useCloudinary = !!(
+  env.CLOUDINARY_URL ||
+  (env.CLOUDINARY_CLOUD_NAME && env.CLOUDINARY_API_KEY && env.CLOUDINARY_API_SECRET)
+);
+// Default to MongoDB (durable, always available). CLOUDINARY_*/SUPABASE_* opt in; STORAGE_DRIVER overrides.
+const driver = env.STORAGE_DRIVER ?? (useCloudinary ? 'cloudinary' : useSupabase ? 'supabase' : 'mongodb');
 const backend: StorageBackend =
-  driver === 'local' ? localBackend : driver === 'supabase' ? createSupabaseBackend() : createMongoBackend();
+  driver === 'local'
+    ? localBackend
+    : driver === 'supabase'
+      ? createSupabaseBackend()
+      : driver === 'cloudinary'
+        ? createCloudinaryBackend()
+        : createMongoBackend();
 
 export const putPrivate = (key: string, data: Buffer, contentType?: string) => backend.putPrivate(key, data, contentType);
 export const getPrivate = (key: string) => backend.getPrivate(key);
