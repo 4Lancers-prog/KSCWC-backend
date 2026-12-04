@@ -140,9 +140,12 @@ function createCloudinaryBackend(): StorageBackend {
   };
   const signedUrl = (key: string, expiresInSeconds: number) => {
     const { publicId, ext, resourceType } = split(key);
+    // 'private' delivery: the asset has no public URL; it is fetched only via this signed download
+    // link. Unlike 'authenticated', private delivery of PDF/raw files is not blocked by Cloudinary's
+    // restricted-delivery gate, so PDFs/Word docs download correctly while staying non-public.
     return cloudinary.utils.private_download_url(publicId, ext || '', {
       resource_type: resourceType,
-      type: 'authenticated',
+      type: 'private',
       expires_at: Math.floor(Date.now() / 1000) + expiresInSeconds,
     });
   };
@@ -153,7 +156,7 @@ function createCloudinaryBackend(): StorageBackend {
       await cloudinary.uploader.upload(dataUri, {
         public_id: publicId,
         resource_type: resourceType,
-        type: 'authenticated',
+        type: 'private',
         overwrite: true,
         invalidate: true,
         ...(ext ? { format: ext } : {}),
@@ -163,12 +166,22 @@ function createCloudinaryBackend(): StorageBackend {
     async getPrivate(key) {
       const res = await fetch(signedUrl(key, 300));
       if (!res.ok) throw new Error(`storage object not found: ${key} (${res.status})`);
-      return Buffer.from(await res.arrayBuffer());
+      const buf = Buffer.from(await res.arrayBuffer());
+      // Cloudinary returns a 200 with a JSON error body when delivery is blocked
+      // (e.g. {"error":{"message":"...","code":"show_original_..."}}). Never hand that
+      // back as if it were the file — surface it as an error instead.
+      const ctype = res.headers.get('content-type') ?? '';
+      if (ctype.includes('application/json') || buf.subarray(0, 9).toString('latin1') === '{"error":') {
+        let why = buf.subarray(0, 300).toString('latin1');
+        try { why = JSON.parse(buf.toString('latin1')).error?.message ?? why; } catch { /* keep raw */ }
+        throw new Error(`Cloudinary refused to deliver ${key}: ${why}`);
+      }
+      return buf;
     },
     async existsPrivate(key) {
       const { publicId, resourceType } = split(key);
       try {
-        await cloudinary.api.resource(publicId, { resource_type: resourceType, type: 'authenticated' });
+        await cloudinary.api.resource(publicId, { resource_type: resourceType, type: 'private' });
         return true;
       } catch {
         return false;
